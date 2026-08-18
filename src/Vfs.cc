@@ -1,6 +1,13 @@
 // Copyright © 2023-2024 GothicKit Contributors.
 // SPDX-License-Identifier: MIT
 #include "zenkit/Vfs.hh"
+
+#ifdef _ZK_WITH_PREAD
+	#include <fcntl.h>
+	#include <sys/stat.h>
+	#include <unistd.h>
+#endif
+
 #include "zenkit/Misc.hh"
 
 #include "Internal.hh"
@@ -13,13 +20,18 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stack>
+#include <stdexcept>
 
 namespace zenkit {
+
 	static constexpr std::string_view VFS_DISK_SIGNATURE_G1 = "PSVDSC_V2.00\r\n\r\n";
 	static constexpr std::string_view VFS_DISK_SIGNATURE_G2 = "PSVDSC_V2.00\n\r\n\r";
 	static constexpr std::string_view VFS_DISK_SIGNATURE_VDFSTOOL = "PSVDSC_V2.00\x1A\x1A\x1A\x1A";
@@ -31,8 +43,15 @@ namespace zenkit {
 	static constexpr uint32_t VFS_VOLUME_FLAG_NORMAL = 0x50; ///< 80 — file data is stored uncompressed
 	static constexpr uint32_t VFS_VOLUME_FLAG_ZIPPED = 0xA0; ///< 160 — file data is stored as ZippedStream blocks
 
+	static constexpr std::size_t VFS_CATALOG_ENTRY_SIZE = 80;
+
+	static constexpr std::size_t VFS_HEADER_SIZE = 296; ///< 256 byte comment, 16 byte signature, six uints.
+
 	VfsBrokenDiskError::VfsBrokenDiskError(std::string const& signature)
 	    : Error("VFS disk signature not recognized: \"" + signature + "\"") {}
+
+	VfsBrokenDiskError::VfsBrokenDiskError(VfsBrokenDiskError::Message, std::string const& message)
+	    : Error(std::string {message}) {}
 
 	VfsFileExistsError::VfsFileExistsError(std::string const& name) : Error("file exists: \"" + name + "\"") {}
 
@@ -41,8 +60,15 @@ namespace zenkit {
 	VfsFileDescriptor::VfsFileDescriptor(std::byte const* mem, size_t len, bool del, bool zip, size_t raw)
 	    : memory(mem), size(len), raw_size(raw == 0 ? len : raw), zipped(zip), refcnt(del ? new size_t(1) : nullptr) {}
 
+#ifdef _ZK_WITH_PREAD
+	VfsFileDescriptor::VfsFileDescriptor(std::shared_ptr<int> src, std::uint64_t off, size_t len, bool zip, size_t raw)
+	    : memory(nullptr), size(len), raw_size(raw == 0 ? len : raw), zipped(zip), src_handle(std::move(src)),
+	      src_off(off), refcnt(nullptr) {}
+#endif
+
 	VfsFileDescriptor::VfsFileDescriptor(VfsFileDescriptor const& cpy)
-	    : memory(cpy.memory), size(cpy.size), raw_size(cpy.raw_size), zipped(cpy.zipped), refcnt(cpy.refcnt) {
+	    : memory(cpy.memory), size(cpy.size), raw_size(cpy.raw_size), zipped(cpy.zipped), src_handle(cpy.src_handle),
+	      src_off(cpy.src_off), refcnt(cpy.refcnt) {
 		if (this->refcnt == nullptr) return;
 		*this->refcnt += 1;
 	}
@@ -123,8 +149,140 @@ namespace zenkit {
 		return true;
 	}
 
+#ifdef _ZK_WITH_PREAD
+	// A short read is an error, not a truncated result: it would be written back out as content.
+	static std::vector<std::byte> vfs_read_exact(int fd, std::uint64_t off, std::size_t len) {
+		std::vector<std::byte> buf(len);
+
+		std::size_t got = 0;
+		while (got < len) {
+			auto n = ::pread(fd, reinterpret_cast<char*>(buf.data()) + got, len - got, static_cast<off_t>(off + got));
+
+			if (n < 0) {
+				if (errno == EINTR) continue;
+				throw std::runtime_error {"Failed to read VFS disk: " + std::string {strerror(errno)}};
+			}
+
+			if (n == 0) {
+				throw VfsBrokenDiskError {VfsBrokenDiskError::Message {},
+				                          "VFS disk ended after " + std::to_string(got) + " of " + std::to_string(len) +
+				                              " bytes"};
+			}
+
+			got += static_cast<std::size_t>(n);
+		}
+
+		return buf;
+	}
+
+	namespace {
+		// Reads a region of an archive on demand, holding only the buffer below.
+		class ReadVfsRegion final : public Read {
+		public:
+			ReadVfsRegion(std::shared_ptr<int> handle, std::uint64_t offset, std::size_t length)
+			    : _m_handle(std::move(handle)), _m_offset(offset), _m_length(length) {}
+
+			size_t read(void* buf, size_t len) noexcept override {
+				if (_m_position >= _m_length) return 0;
+				len = std::min(len, _m_length - _m_position);
+
+				auto* out = static_cast<std::byte*>(buf);
+				std::size_t done = 0;
+
+				while (done < len) {
+					if (_m_buffered > 0 && _m_position >= _m_buffer_at && _m_position < _m_buffer_at + _m_buffered) {
+						auto have = _m_buffer_at + _m_buffered - _m_position;
+						auto take = std::min(have, len - done);
+						memcpy(out + done, _m_buffer.data() + (_m_position - _m_buffer_at), take);
+
+						done += take;
+						_m_position += take;
+						continue;
+					}
+
+					if (len - done >= _m_buffer.size()) {
+						auto n = this->pull(out + done, len - done, _m_position);
+						if (n == 0) break;
+
+						done += n;
+						_m_position += n;
+						continue;
+					}
+
+					_m_buffer_at = _m_position;
+					_m_buffered =
+					    this->pull(_m_buffer.data(), std::min(_m_buffer.size(), _m_length - _m_position), _m_position);
+					if (_m_buffered == 0) break;
+				}
+
+				return done;
+			}
+
+			void seek(ssize_t off, Whence whence) noexcept override {
+				// As in ReadMemory, a seek outside the region leaves the position alone.
+				auto target = detail::seek_internal(_m_position, _m_length, off, whence);
+				if (target > _m_length) return;
+
+				_m_position = target;
+			}
+
+			[[nodiscard]] size_t tell() const noexcept override {
+				return _m_position;
+			}
+
+			[[nodiscard]] bool eof() const noexcept override {
+				return _m_position >= _m_length;
+			}
+
+		private:
+			// Read is noexcept, so failures are logged and reported as short reads.
+			std::size_t pull(std::byte* dst, std::size_t len, std::size_t at) noexcept {
+				while (true) {
+					auto n = ::pread(*_m_handle, reinterpret_cast<char*>(dst), len, static_cast<off_t>(_m_offset + at));
+					if (n >= 0) return static_cast<std::size_t>(n);
+					if (errno == EINTR) continue;
+
+					ZKLOGE("Vfs", "Failed to read %zu bytes from the disk: %s", len, strerror(errno));
+					return 0;
+				}
+			}
+
+			std::shared_ptr<int> _m_handle;
+			std::uint64_t _m_offset;
+			std::size_t _m_length;
+			std::size_t _m_position = 0;
+
+			std::array<std::byte, 4096> _m_buffer {};
+			std::size_t _m_buffer_at = 0; ///< Where in the region the buffered bytes start.
+			std::size_t _m_buffered = 0;  ///< How many bytes of the buffer are valid.
+		};
+	} // namespace
+#endif
+
 	std::unique_ptr<Read> VfsNode::open_read() const {
 		auto fd = std::get<VfsFileDescriptor>(_m_data);
+
+#ifdef _ZK_WITH_PREAD
+		if (fd.memory == nullptr && fd.src_handle != nullptr) {
+			auto reader = std::make_unique<ReadVfsRegion>(fd.src_handle, fd.src_off, fd.size);
+
+	#ifdef _ZK_WITH_ZIPPED_VDF
+			if (fd.zipped) {
+				auto zipped = Read::from_zipped(std::move(reader));
+				if (zipped != nullptr) {
+					return zipped;
+				}
+
+				// ZippedStream header validation failed (e.g. raw Ogg Vorbis audio). Fall back to
+				// raw data using the catalog entry size; from_zipped consumed the first reader.
+				return std::make_unique<ReadVfsRegion>(fd.src_handle, fd.src_off, fd.raw_size);
+			}
+	#endif
+
+			return reader;
+		}
+#endif
+
 		auto reader = Read::from(fd.memory, fd.size);
 
 #ifdef _ZK_WITH_ZIPPED_VDF
@@ -403,7 +561,81 @@ namespace zenkit {
 		w->write(catalog.data(), catalog.size());
 	}
 
-	void Vfs::mount_disk(std::filesystem::path const& host, VfsOverwriteBehavior overwrite) {
+	void Vfs::mount_disk(std::filesystem::path const& host, VfsOverwriteBehavior overwrite, VfsMountMode mode) {
+#ifdef _ZK_WITH_PREAD
+		if (mode == VfsMountMode::LAZY) {
+			// Shared with the descriptors: the archive closes once no node reads from it any more.
+			auto handle =
+			    std::shared_ptr<int> {new int {::open(host.string().c_str(), O_RDONLY | O_CLOEXEC)}, [](int* p) {
+				                          if (*p >= 0) ::close(*p);
+				                          delete p;
+			                          }};
+
+			if (*handle < 0) {
+				throw std::runtime_error {"Failed to open " + host.string() + ": " + strerror(errno)};
+			}
+
+			struct stat st {};
+			if (::fstat(*handle, &st) != 0) {
+				throw std::runtime_error {"Failed to stat " + host.string() + ": " + strerror(errno)};
+			}
+			auto file_size = static_cast<std::size_t>(st.st_size);
+
+			auto header = vfs_read_exact(*handle, 0, VFS_HEADER_SIZE);
+
+			// Read field by field as in mount_disk(buffer) below, so both mount paths take the
+			// header apart the same way.
+			auto hr = Read::from(&header);
+			(void) hr->read_string(256); // comment
+			auto signature = hr->read_string(16);
+
+			// Before anything is sized from the header.
+			if (signature != VFS_DISK_SIGNATURE_VDFSTOOL && signature != VFS_DISK_SIGNATURE_G1 &&
+			    signature != VFS_DISK_SIGNATURE_G2) {
+				throw VfsBrokenDiskError {signature};
+			}
+
+			auto entries = hr->read_uint();
+			auto files = hr->read_uint();
+			[[maybe_unused]] auto timestamp = hr->read_uint();
+			[[maybe_unused]] auto archive_size = hr->read_uint();
+			auto catalog_offset = static_cast<std::uint64_t>(hr->read_uint());
+
+			// ZenKit wrote the entry and file counts the wrong way round before 51540d8, so trust
+			// whichever is larger: the catalog holds every entry, of which the files are a subset.
+			auto entry_count = static_cast<std::uint64_t>(std::max(entries, files));
+			if (catalog_offset == 0) catalog_offset = VFS_HEADER_SIZE;
+
+			auto catalog_size = entry_count * VFS_CATALOG_ENTRY_SIZE;
+			if (catalog_offset > file_size || catalog_size > file_size - catalog_offset) {
+				throw VfsBrokenDiskError {VfsBrokenDiskError::Message {},
+				                          "VFS disk catalog does not fit in " + host.string()};
+			}
+
+			// Kept adjacently, so an archive whose catalog follows its data doesn't cost the whole file.
+			auto& owned = _m_data.emplace_back(new std::byte[VFS_HEADER_SIZE + catalog_size]);
+			memcpy(owned.get(), header.data(), VFS_HEADER_SIZE);
+
+			// Entry offsets are catalog-relative, so only the header needs to know it moved.
+			for (std::size_t i = 0; i < 4; ++i) {
+				owned[288 + i] = static_cast<std::byte>((VFS_HEADER_SIZE >> (i * 8)) & 0xFF);
+			}
+
+			if (catalog_size > 0) {
+				auto catalog = vfs_read_exact(*handle, catalog_offset, static_cast<std::size_t>(catalog_size));
+				memcpy(owned.get() + VFS_HEADER_SIZE, catalog.data(), static_cast<std::size_t>(catalog_size));
+			}
+
+			this->mount_disk(owned.get(),
+			                 VFS_HEADER_SIZE + static_cast<std::size_t>(catalog_size),
+			                 overwrite,
+			                 handle,
+			                 file_size);
+			return;
+		}
+#else
+		(void) mode; // no pread() here, so LAZY falls back to FULL
+#endif
 #ifdef _ZK_WITH_MMAP
 		auto& mem = _m_data_mapped.emplace_back(host);
 		this->mount_disk(mem.data(), mem.size(), overwrite);
@@ -581,7 +813,11 @@ namespace zenkit {
 		}
 	}
 
-	void Vfs::mount_disk(std::byte const* buf, std::size_t size, VfsOverwriteBehavior overwrite) {
+	void Vfs::mount_disk(std::byte const* buf,
+	                     std::size_t size,
+	                     VfsOverwriteBehavior overwrite,
+	                     std::shared_ptr<int> const& src_handle,
+	                     std::size_t src_size) {
 		auto r = Read::from(buf, size);
 
 		auto comment = r->read_string(256);
@@ -624,8 +860,70 @@ namespace zenkit {
 			catalog_offset = r->tell();
 		}
 
+		std::size_t extent_limit = src_handle != nullptr ? src_size : size;
+
+		// A zipped entry's catalog size is its uncompressed length, so where its data ends has to be
+		// derived from where the next entry's begins; the alternative is the end of the archive.
+		std::vector<std::uint32_t> data_offsets;
+		if (zipped) {
+			auto catalog_end = std::min<std::uint64_t>(
+			    size,
+			    static_cast<std::uint64_t>(catalog_offset) +
+			        static_cast<std::uint64_t>(std::max(entry_count, file_count)) * VFS_CATALOG_ENTRY_SIZE);
+
+			for (auto pos = static_cast<std::uint64_t>(catalog_offset); pos + VFS_CATALOG_ENTRY_SIZE <= catalog_end;
+			     pos += VFS_CATALOG_ENTRY_SIZE) {
+				r->seek(static_cast<ssize_t>(pos + 64), Whence::BEG);
+
+				auto e_offset = r->read_uint();
+				[[maybe_unused]] auto e_size = r->read_uint();
+				auto e_type = r->read_uint();
+
+				if ((e_type & 0x80000000) != 0) continue; // a directory stores no data
+				data_offsets.push_back(e_offset);
+			}
+
+			std::sort(data_offsets.begin(), data_offsets.end());
+			data_offsets.erase(std::unique(data_offsets.begin(), data_offsets.end()), data_offsets.end());
+		}
+
+		auto data_extent = [&data_offsets, extent_limit](std::uint32_t offset) {
+			auto next = std::upper_bound(data_offsets.begin(), data_offsets.end(), offset);
+			if (next == data_offsets.end()) return extent_limit;
+			return std::min(extent_limit, static_cast<std::size_t>(*next));
+		};
+
+		auto make_file = [&](std::uint32_t e_offset, std::uint32_t e_size) -> std::optional<VfsFileDescriptor> {
+			// For zipped VDFs, entry.Size is the uncompressed size; the actual compressed data at
+			// e_offset is smaller. Only check offset validity. For normal VDFs, the full extent
+			// must fit within the archive.
+			if (zipped ? (e_offset >= extent_limit) : (static_cast<std::uint64_t>(e_offset) + e_size > extent_limit)) {
+				return std::nullopt;
+			}
+
+			// raw_size keeps the catalog size for the fallback used by data which turns out not to
+			// be a ZippedStream at all (e.g. raw audio).
+			auto desc_size = zipped ? (data_extent(e_offset) - e_offset) : static_cast<std::size_t>(e_size);
+
+#ifdef _ZK_WITH_PREAD
+			if (src_handle != nullptr) {
+				return VfsFileDescriptor {src_handle, e_offset, desc_size, zipped, e_size};
+			}
+#endif
+
+			return VfsFileDescriptor {buf + e_offset, desc_size, false, zipped, e_size};
+		};
+
 		std::function<bool(VfsNode*)> load_entry =
-		    [&load_entry, overwrite, catalog_offset, timestamp, zipped, &r, buf, size](VfsNode* parent) {
+		    [&load_entry, overwrite, catalog_offset, timestamp, &r, size, &make_file](VfsNode* parent) {
+			    // Reads past the end yield zero bytes rather than failing, so read_uint() returns
+			    // 0 forever, the `last` bit never arrives and the position never advances.
+			    if (r->tell() + VFS_CATALOG_ENTRY_SIZE > size) {
+				    throw VfsBrokenDiskError {VfsBrokenDiskError::Message {},
+				                              "VFS disk catalog entry at " + std::to_string(r->tell()) +
+				                                  " extends past the end of the catalog"};
+			    }
+
 			    auto e_name = r->read_string(64);
 			    auto e_offset = r->read_uint();
 			    auto e_size = r->read_uint();
@@ -680,18 +978,24 @@ namespace zenkit {
 					    existing = parent->create(VfsNode::directory(e_name, timestamp));
 				    }
 
+				    // A seek past the end is silently ignored, which would leave the recursion
+				    // adopting whatever entries physically follow this one as its children.
+				    auto sub_catalog = static_cast<std::uint64_t>(catalog_offset) +
+				        static_cast<std::uint64_t>(e_offset) * VFS_CATALOG_ENTRY_SIZE;
+				    if (sub_catalog + VFS_CATALOG_ENTRY_SIZE > size) {
+					    throw VfsBrokenDiskError {VfsBrokenDiskError::Message {},
+					                              "VFS disk directory \"" + e_name + "\" points at " +
+					                                  std::to_string(sub_catalog) + ", past the end of the catalog"};
+				    }
+
 				    auto self_offset = r->tell();
-				    r->seek(catalog_offset + e_offset * 80, Whence::BEG);
+				    r->seek(static_cast<ssize_t>(sub_catalog), Whence::BEG);
 				    while (!load_entry(existing))
 					    ;
 				    r->seek(static_cast<ssize_t>(self_offset), Whence::BEG);
 			    } else {
-				    // For zipped VDFs, entry.Size is the uncompressed size; the actual
-				    // compressed data at e_offset is smaller. Only check offset validity.
-				    // For normal VDFs, the full extent must fit within the archive.
-				    if (zipped ? (e_offset >= size) : (e_offset + e_size > size)) {
-					    return last;
-				    }
+				    auto file = make_file(e_offset, e_size);
+				    if (!file.has_value()) return last;
 
 				    if (existing != nullptr) {
 					    switch (overwrite) {
@@ -714,14 +1018,7 @@ namespace zenkit {
 					    parent->remove(e_name);
 				    }
 
-				    // For zipped files, the descriptor gets the full remaining buffer
-				    // so ReadZipped can read the compressed stream. raw_size preserves
-				    // the catalog entry size for fallback (e.g. raw audio files).
-				    auto desc_size = zipped ? (size - e_offset) : static_cast<std::size_t>(e_size);
-				    (void) parent->create(
-				        VfsNode::file(e_name,
-				                      VfsFileDescriptor {buf + e_offset, desc_size, false, zipped, e_size},
-				                      timestamp));
+				    (void) parent->create(VfsNode::file(e_name, *file, timestamp));
 			    }
 
 			    return last;

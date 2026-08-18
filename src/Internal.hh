@@ -2,7 +2,31 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "zenkit/Logger.hh"
+#include "zenkit/Stream.hh"
+
+#include <cstddef>
 #include <cstdint>
+
+namespace zenkit::detail {
+	/// \brief Calculates the position a seek operation moves to, without bounding it.
+	ZKINT inline std::size_t seek_internal(std::size_t pos, std::size_t end, ssize_t off, Whence whence) {
+		auto new_position = static_cast<ssize_t>(pos);
+
+		switch (whence) {
+		case Whence::BEG:
+			new_position = off;
+			break;
+		case Whence::CUR:
+			new_position = new_position + off;
+			break;
+		case Whence::END:
+			new_position = static_cast<ssize_t>(end) + off;
+			break;
+		}
+
+		return static_cast<std::size_t>(new_position);
+	}
+} // namespace zenkit::detail
 
 #ifndef _MSC_VER
 	#define ZKLOGT(...) zenkit::Logger::log(zenkit::LogLevel::TRACE, __VA_ARGS__)

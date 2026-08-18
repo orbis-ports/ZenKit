@@ -7,6 +7,7 @@
 #include "Mmap.hh"
 #include "Stream.hh"
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <set>
@@ -19,6 +20,13 @@ namespace zenkit {
 	class VfsBrokenDiskError final : public Error {
 	public:
 		ZKINT explicit VfsBrokenDiskError(std::string const& signature);
+
+		/// \brief Tag selecting the constructor which takes a complete message.
+		struct Message {};
+
+		/// \brief Constructs an error for a disk which is corrupt in some way other than its
+		///        signature, using the given message verbatim.
+		ZKINT VfsBrokenDiskError(Message, std::string const& message);
 	};
 
 	class VfsFileExistsError final : public Error {
@@ -36,13 +44,35 @@ namespace zenkit {
 		FILE = 2,
 	};
 
+	enum class VfsMountMode {
+		FULL = 0, ///< Read or map the whole archive when mounting it.
+		LAZY = 1, ///< Read only the catalog; file data is read on demand. Falls back to #FULL without pread().
+	};
+
 	struct VfsFileDescriptor {
 		std::byte const* memory;
 		std::size_t size;
 		std::size_t raw_size; ///< The catalog entry size (uncompressed size for zipped files).
 		bool zipped;          ///< Whether the file data is stored as a Union ZippedStream.
 
+		/// \brief The archive this file's bytes are read from, or `nullptr` when \p memory holds them.
+		///
+		/// The handle owns the file descriptor and is shared by every descriptor pointing into the
+		/// same archive, so the archive stays open exactly as long as some node still reads from it.
+		std::shared_ptr<int> src_handle {};
+		std::uint64_t src_off = 0; ///< Offset of the file data within \p src_handle.
+
 		VfsFileDescriptor(std::byte const* mem, size_t len, bool del, bool zipped = false, size_t raw_size = 0);
+
+#ifdef _ZK_WITH_PREAD
+		/// \brief Constructs a descriptor that owns no memory and instead names where the bytes
+		///        live in the archive on disk; open_read() reads exactly `size` bytes on demand.
+		VfsFileDescriptor(std::shared_ptr<int> src_handle,
+		                  std::uint64_t src_off,
+		                  size_t len,
+		                  bool zipped,
+		                  size_t raw_size);
+#endif
 		VfsFileDescriptor(VfsFileDescriptor const& cpy);
 		~VfsFileDescriptor() noexcept;
 
@@ -142,10 +172,13 @@ namespace zenkit {
 		///
 		/// \param host The path of the disk to mount.
 		/// \param overwrite The behavior of the system when conflicting files are found.
+		/// \param mode Whether to read the whole archive up front or only its catalog.
 		/// \throws VfsBrokenDiskError if the disk file is corrupted or invalid and thus, can't be loaded.
+		/// \throws std::runtime_error if the disk file can't be opened or read.
 		/// \see #mount_disk(buffer, VfsOverwriteBehavior)
 		ZKAPI void mount_disk(std::filesystem::path const& host,
-		                      VfsOverwriteBehavior overwrite = VfsOverwriteBehavior::OLDER);
+		                      VfsOverwriteBehavior overwrite = VfsOverwriteBehavior::OLDER,
+		                      VfsMountMode mode = VfsMountMode::FULL);
 
 		/// \brief Mount the disk file in the given buffer into the file system.
 		///
@@ -207,7 +240,16 @@ namespace zenkit {
 #endif
 
 	private:
-		ZKINT void mount_disk(std::byte const* buf, std::size_t size, VfsOverwriteBehavior overwrite);
+		/// \param buf A buffer holding the header and catalog, and for a FULL mount the file data too.
+		/// \param size The size of \p buf, which bounds catalog parsing in both modes.
+		/// \param src_handle When set, file data is read from this archive rather than from \p buf.
+		/// \param src_size Size of the archive behind \p src_handle, which bounds the entries when
+		///        \p buf holds only the catalog.
+		ZKINT void mount_disk(std::byte const* buf,
+		                      std::size_t size,
+		                      VfsOverwriteBehavior overwrite,
+		                      std::shared_ptr<int> const& src_handle = nullptr,
+		                      std::size_t src_size = 0);
 		ZKINT void save_internal(Write* w, GameVersion version, time_t unix_t, bool compressed) const;
 
 		VfsNode _m_root;

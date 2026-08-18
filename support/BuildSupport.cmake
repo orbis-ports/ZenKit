@@ -109,6 +109,26 @@ function(bs_check_posix_mmap _MMAP_AVAIL)
     return()
 endfunction()
 
+function(bs_check_posix_pread _PREAD_AVAIL)
+    check_c_source_compiles("
+    #include <sys/fcntl.h>
+    #include <sys/stat.h>
+    #include <unistd.h>
+    int main(int argc, char** argv) {
+        char buf[16];
+		int handle = open(argv[1], O_RDONLY | O_CLOEXEC);
+		struct stat st;
+		fstat(handle, &st);
+        pread(handle, buf, sizeof buf, 0);
+		close(handle);
+        return 0;
+    }" _HAS_POSIX_PREAD)
+
+    # return _HAS_POSIX_PREAD
+    set(${_PREAD_AVAIL} ${_HAS_POSIX_PREAD} PARENT_SCOPE)
+    return()
+endfunction()
+
 function(bs_check_win32_mmap _MMAP_AVAIL)
     check_c_source_compiles("
     #include <windows.h>

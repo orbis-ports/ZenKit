@@ -193,8 +193,7 @@ namespace zenkit {
 	}
 
 	std::span<DaedalusSymbol> DaedalusScript::find_parameters_for_function(DaedalusSymbol const* parent) {
-		return std::span<DaedalusSymbol>(_m_symbols.begin() + parent->index() + 1,
-		                                 _m_symbols.begin() + parent->index() + parent->count() + 1);
+		return std::span<DaedalusSymbol>(_m_symbols.data() + parent->index() + 1, parent->count());
 	}
 
 	std::span<DaedalusSymbol> DaedalusScript::find_locals_for_function(DaedalusSymbol const* parent) {
@@ -205,14 +204,13 @@ namespace zenkit {
 			    name[parent->name().size()] == '.') {
 				continue;
 			}
-			return std::span<DaedalusSymbol>(_m_symbols.begin() + first, _m_symbols.begin() + i);
+			return std::span<DaedalusSymbol>(_m_symbols.data() + first, i - first);
 		}
 		return {};
 	}
 
 	std::span<DaedalusSymbol const> DaedalusScript::find_parameters_for_function(DaedalusSymbol const* parent) const {
-		return std::span<DaedalusSymbol const>(_m_symbols.begin() + parent->index() + 1,
-		                                       _m_symbols.begin() + parent->index() + parent->count() + 1);
+		return std::span<DaedalusSymbol const>(_m_symbols.data() + parent->index() + 1, parent->count());
 	}
 
 	std::vector<DaedalusSymbol*> DaedalusScript::find_class_members(DaedalusSymbol const& cls) {

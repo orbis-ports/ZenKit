@@ -192,24 +192,6 @@ namespace zenkit {
 		    std::ios::end,
 		};
 
-		ZKINT inline size_t seek_internal(size_t pos, size_t end, ssize_t off, Whence whence) {
-			auto new_position = static_cast<ssize_t>(pos);
-
-			switch (whence) {
-			case Whence::BEG:
-				new_position = off;
-				break;
-			case Whence::CUR:
-				new_position = new_position + off;
-				break;
-			case Whence::END:
-				new_position = static_cast<ssize_t>(end) + off;
-				break;
-			}
-
-			return static_cast<size_t>(new_position);
-		}
-
 		class ReadFile final ZKINT : public Read {
 		public:
 			explicit ReadFile(FILE* stream) : _m_stream(stream) {}
@@ -265,6 +247,8 @@ namespace zenkit {
 
 			size_t read(void* buf, size_t len) noexcept override {
 				len = _m_position + len > _m_length ? _m_length - _m_position : len;
+				if (len == 0) return 0;
+
 				memcpy(buf, _m_bytes + _m_position, len);
 				_m_position += len;
 				return len;

@@ -42,6 +42,11 @@ namespace zenkit {
 		std::size_t raw_size; ///< The catalog entry size (uncompressed size for zipped files).
 		bool zipped;          ///< Whether the file data is stored as a Union ZippedStream.
 
+		/// \brief The disk or host file to read from when the file is opened, or `nullptr` if it is in \p memory.
+		///        It has to stay at this path for as long as the node is used.
+		std::shared_ptr<std::filesystem::path const> disk {};
+		std::size_t disk_offset = 0;
+
 		VfsFileDescriptor(std::byte const* mem, size_t len, bool del, bool zipped = false, size_t raw_size = 0);
 		VfsFileDescriptor(VfsFileDescriptor const& cpy);
 		~VfsFileDescriptor() noexcept;
@@ -207,7 +212,10 @@ namespace zenkit {
 #endif
 
 	private:
-		ZKINT void mount_disk(std::byte const* buf, std::size_t size, VfsOverwriteBehavior overwrite);
+		ZKINT void mount_disk(std::byte const* buf,
+		                      std::size_t size,
+		                      VfsOverwriteBehavior overwrite,
+		                      std::shared_ptr<std::filesystem::path const> const& disk = nullptr);
 		ZKINT void save_internal(Write* w, GameVersion version, time_t unix_t, bool compressed) const;
 
 		VfsNode _m_root;

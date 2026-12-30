@@ -9,6 +9,14 @@
 #include <string>
 #include <vector>
 
+static std::string read_all(zenkit::Read* r) {
+	r->seek(0, zenkit::Whence::END);
+	std::string s(r->tell(), '\0');
+	r->seek(0, zenkit::Whence::BEG);
+	r->read(s.data(), s.size());
+	return s;
+}
+
 void check_vfs(zenkit::Vfs const& vdf) {
 	// Checks if all entries are here
 
@@ -18,6 +26,8 @@ void check_vfs(zenkit::Vfs const& vdf) {
 	auto const* config_yml = vdf.find("config.yml");
 	CHECK_NE(config_yml, nullptr);
 	CHECK(config_yml->type() == zenkit::VfsNodeType::FILE);
+	CHECK_EQ(read_all(config_yml->open_read().get()),
+	         read_all(zenkit::Read::from("./samples/basic.vdf.dir/config.yml").get()));
 
 	auto const* readme_md = vdf.find("readme.md");
 	CHECK_NE(readme_md, nullptr);
